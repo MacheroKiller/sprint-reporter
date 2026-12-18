@@ -3,15 +3,37 @@ Client for interacting with the Taiga (Chaquén) REST API.
 
 This module provides a lightweight wrapper around the Taiga REST API,
 handling authentication and exposing helper methods to retrieve the
-authenticated user's projects and assigned User Stories for a specific
-sprint.
+authenticated user's projects and assigned User Stories for a range of
+sprints.
 """
 
 import os
 import re
 
 import requests
-from dotenv import load_dotenv
+
+
+# Seconds to wait for each Taiga API request.
+DEFAULT_TIMEOUT = 30
+
+# Matches sprint slugs such as ``sprint-6-2026``, ``sprint-06-2026`` or
+# ``sprint-0006-2026``, capturing the sprint number and the year.
+SPRINT_SLUG_PATTERN = re.compile(r"^sprint-0*(\d+)-(\d{4})")
+
+
+class TaigaAPIError(Exception):
+    """
+    Raised when the Taiga API returns an unsuccessful response.
+
+    Attributes:
+        status_code (int): HTTP status code returned by the API.
+        body (str): Raw response body, useful for debugging.
+    """
+
+    def __init__(self, status_code, body):
+        super().__init__(f"{status_code}: {body}")
+        self.status_code = status_code
+        self.body = body
 
 
 class TaigaClient:
@@ -20,14 +42,14 @@ class TaigaClient:
 
     The client manages authentication and provides convenience methods
     for retrieving the authenticated user's assigned User Stories within
-    a given sprint.
+    a range of sprints.
 
     Authentication is performed using username and password credentials.
     Once authenticated, all subsequent requests reuse the same HTTP
     session.
     """
 
-    def __init__(self, base_url=None, dotenv_path=".env"):
+    def __init__(self, base_url=None, timeout=DEFAULT_TIMEOUT):
         """
         Initialize the API client.
 
@@ -36,9 +58,8 @@ class TaigaClient:
                 Base URL of the Taiga REST API. If omitted, the value of
                 the ``TAIGA_URL`` environment variable is used.
 
-            dotenv_path (str, optional):
-                Path to the ``.env`` file containing the application
-                configuration.
+            timeout (int, optional):
+                Seconds to wait for each API request.
 
         Raises:
             ValueError:
@@ -46,10 +67,8 @@ class TaigaClient:
                 environment variable is not defined.
         """
 
-        load_dotenv(dotenv_path)
-
-        self.dotenv_path = dotenv_path
         self.base_url = base_url or os.getenv("TAIGA_URL")
+        self.timeout = timeout
 
         if not self.base_url:
             raise ValueError(
@@ -57,14 +76,12 @@ class TaigaClient:
                 "file or provide the base_url argument."
             )
 
-        self.session = requests.Session()
-        self.session.headers["Authorization"] = ""
+        # Endpoints are concatenated to the base URL, so it must end
+        # with a slash (e.g. ``https://host/api/v1/``).
+        if not self.base_url.endswith("/"):
+            self.base_url += "/"
 
-        # Matches sprint slugs such as:
-        # sprint-6-2026
-        # sprint-06-2026
-        # sprint-0006-2026
-        self.sprint_slug_pattern = re.compile(r"^sprint-0*(\d+)-(\d{4})")
+        self.session = requests.Session()
 
     def _get_auth_token(self, username, password):
         """
@@ -86,7 +103,7 @@ class TaigaClient:
                 Bearer authentication token.
 
         Raises:
-            Exception:
+            TaigaAPIError:
                 If authentication fails.
         """
 
@@ -96,15 +113,7 @@ class TaigaClient:
             "type": "normal",
         }
 
-        response = requests.post(
-            self.base_url + "auth",
-            json=credentials,
-        )
-
-        if not response.ok:
-            raise Exception(f"{response.status_code}: {response.text}")
-
-        raw_token = response.json()["auth_token"]
+        raw_token = self._request("POST", "auth", json=credentials)["auth_token"]
         auth_token = f"Bearer {raw_token}"
 
         self.session.headers["Authorization"] = auth_token
@@ -134,9 +143,11 @@ class TaigaClient:
                 Parsed JSON response.
 
         Raises:
-            Exception:
+            TaigaAPIError:
                 If the request is unsuccessful.
         """
+
+        kwargs.setdefault("timeout", self.timeout)
 
         response = self.session.request(
             method=method.upper(),
@@ -144,10 +155,10 @@ class TaigaClient:
             **kwargs,
         )
 
-        if response.ok:
-            return response.json()
+        if not response.ok:
+            raise TaigaAPIError(response.status_code, response.text)
 
-        raise Exception(f"{response.status_code}: {response.text}")
+        return response.json()
 
     def get_current_user(self):
         """
@@ -158,7 +169,7 @@ class TaigaClient:
                 User information returned by the API.
 
         Raises:
-            Exception:
+            TaigaAPIError:
                 If the request fails.
         """
 
@@ -179,7 +190,7 @@ class TaigaClient:
                 Project identifiers.
 
         Raises:
-            Exception:
+            TaigaAPIError:
                 If the request fails.
         """
 
@@ -195,31 +206,39 @@ class TaigaClient:
     def get_sprint_user_story_ids(
         self,
         project_ids,
-        sprint_number,
+        sprint_start,
+        sprint_end,
         sprint_year,
     ):
         """
-        Retrieve the User Story IDs belonging to a sprint.
+        Retrieve the User Story IDs belonging to a range of sprints.
 
-        The sprint is searched across every project provided.
+        Every milestone (open or closed) of every project provided is
+        inspected, and those whose slug falls within
+        ``sprint_start..sprint_end`` (inclusive) of ``sprint_year`` are
+        kept. Closed milestones are included on purpose: past sprints in
+        the range are usually already closed in Taiga.
 
         Args:
             project_ids (list[int]):
                 Project identifiers.
 
-            sprint_number (int):
-                Sprint number.
+            sprint_start (int):
+                First sprint number of the range (inclusive).
+
+            sprint_end (int):
+                Last sprint number of the range (inclusive).
 
             sprint_year (int):
-                Sprint year.
+                Year the sprints belong to.
 
         Returns:
-            list[int]:
-                User Story identifiers that belong to the requested
-                sprint.
+            list[tuple[int, int]]:
+                ``(sprint_number, story_id)`` pairs for every User Story
+                found in the requested sprints.
 
         Raises:
-            Exception:
+            TaigaAPIError:
                 If any API request fails.
         """
 
@@ -230,28 +249,36 @@ class TaigaClient:
         for project_id in project_ids:
             milestones = self._request(
                 "GET",
-                f"milestones?closed=false&project={project_id}",
+                f"milestones?project={project_id}",
             )
 
-            filtered = [
-                story["id"]
-                for milestone in milestones
-                if self._matches_sprint(milestone["slug"], sprint_number, sprint_year)
-                for story in milestone["user_stories"]
-            ]
+            for milestone in milestones:
+                sprint_number = self._sprint_number_in_range(
+                    milestone["slug"],
+                    sprint_start,
+                    sprint_end,
+                    sprint_year,
+                )
 
-            story_ids.extend(filtered)
+                if sprint_number is None:
+                    continue
+
+                story_ids.extend(
+                    (sprint_number, story["id"])
+                    for story in milestone["user_stories"]
+                )
 
         return story_ids
 
-    def _matches_sprint(
-        self,
+    @staticmethod
+    def _sprint_number_in_range(
         milestone_slug,
-        sprint_number,
+        sprint_start,
+        sprint_end,
         sprint_year,
     ):
         """
-        Determine whether a milestone slug matches the requested sprint.
+        Return the sprint number of a milestone if it is in the range.
 
         Leading zeros in the sprint number are ignored. Therefore,
         ``sprint-6-2026`` and ``sprint-06-2026`` are treated as
@@ -261,45 +288,53 @@ class TaigaClient:
             milestone_slug (str):
                 Milestone slug returned by the API.
 
-            sprint_number (int):
-                Expected sprint number.
+            sprint_start (int):
+                First sprint number of the range (inclusive).
+
+            sprint_end (int):
+                Last sprint number of the range (inclusive).
 
             sprint_year (int):
                 Expected sprint year.
 
         Returns:
-            bool:
-                True if the milestone corresponds to the requested
-                sprint; otherwise False.
+            int | None:
+                The milestone's sprint number if it belongs to the
+                requested range and year; otherwise ``None``.
         """
 
-        match = self.sprint_slug_pattern.match(milestone_slug)
+        match = SPRINT_SLUG_PATTERN.match(milestone_slug)
 
         if not match:
-            return False
+            return None
 
-        number, year = match.groups()
+        number, year = (int(group) for group in match.groups())
 
-        return int(number) == sprint_number and int(year) == sprint_year
+        if year == sprint_year and sprint_start <= number <= sprint_end:
+            return number
+
+        return None
 
     def get_assigned_user_stories(self, story_ids, user_id):
         """
         Retrieve the User Stories assigned to the authenticated user.
 
         Args:
-            story_ids (list[int]):
-                User Story identifiers.
+            story_ids (list[tuple[int, int]]):
+                ``(sprint_number, story_id)`` pairs, as returned by
+                ``get_sprint_user_story_ids``.
 
             user_id (int):
                 Authenticated user identifier.
 
         Returns:
             list[dict]:
-                Assigned User Stories. Each dictionary contains the
-                story ID, reference number, subject and description.
+                Assigned User Stories sorted by sprint and reference.
+                Each dictionary contains the sprint number, story ID,
+                reference number, subject and description.
 
         Raises:
-            Exception:
+            TaigaAPIError:
                 If any API request fails.
         """
 
@@ -307,7 +342,7 @@ class TaigaClient:
 
         assigned_stories = []
 
-        for story_id in story_ids:
+        for sprint_number, story_id in story_ids:
             story = self._request(
                 "GET",
                 f"userstories/{story_id}",
@@ -316,41 +351,49 @@ class TaigaClient:
             if user_id in story["assigned_users"]:
                 assigned_stories.append(
                     {
+                        "sprint": sprint_number,
                         "id": story["id"],
                         "ref": story["ref"],
                         "subject": story["subject"],
-                        "description": story["description"],
+                        "description": story.get("description") or "",
                     }
                 )
+
+        assigned_stories.sort(key=lambda s: (s["sprint"], s["ref"]))
 
         return assigned_stories
 
     def get_my_sprint_stories(
         self,
-        sprint_number,
+        sprint_start,
+        sprint_end,
         sprint_year,
         username,
         password,
     ):
         """
         Retrieve the authenticated user's assigned User Stories for a
-        specific sprint.
+        range of sprints within one year.
 
         This method executes the complete workflow:
 
         - Authenticate the user.
         - Retrieve the authenticated user's information.
         - Retrieve the user's projects.
-        - Locate the requested sprint.
-        - Retrieve the sprint User Stories.
+        - Locate the sprints in the requested range.
+        - Retrieve the sprints' User Stories.
         - Filter the stories assigned to the authenticated user.
 
         Args:
-            sprint_number (int):
-                Sprint number.
+            sprint_start (int):
+                First sprint number of the range (inclusive).
+
+            sprint_end (int):
+                Last sprint number of the range (inclusive). Use the
+                same value as ``sprint_start`` for a single sprint.
 
             sprint_year (int):
-                Sprint year.
+                Year the sprints belong to.
 
             username (str):
                 Taiga username or email.
@@ -360,13 +403,19 @@ class TaigaClient:
 
         Returns:
             list[dict]:
-                Assigned User Stories. Each dictionary contains the
-                story ID, reference number, subject and description.
+                Assigned User Stories sorted by sprint (see
+                ``get_assigned_user_stories``).
 
         Raises:
-            Exception:
+            ValueError:
+                If ``sprint_start`` is greater than ``sprint_end``.
+
+            TaigaAPIError:
                 If authentication or any API request fails.
         """
+
+        if sprint_start > sprint_end:
+            raise ValueError("The first sprint cannot be after the last one.")
 
         self._get_auth_token(username, password)
 
@@ -376,7 +425,8 @@ class TaigaClient:
 
         story_ids = self.get_sprint_user_story_ids(
             project_ids,
-            sprint_number,
+            sprint_start,
+            sprint_end,
             sprint_year,
         )
 
